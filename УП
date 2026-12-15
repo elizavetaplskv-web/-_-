@@ -1,0 +1,793 @@
+//database.py
+import sqlite3
+import math
+from werkzeug.security import generate_password_hash, check_password_hash
+
+DB_NAME = "partners.db"
+
+def get_connection():
+    conn = sqlite3.connect(DB_NAME)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def initialize_database():
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('admin', 'manager'))
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS tip_partnera (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            naimenovanie_tipa TEXT NOT NULL UNIQUE
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS partner (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tip_partnera_id INTEGER NOT NULL,
+            naimenovanie_partnera TEXT NOT NULL,
+            direktor TEXT NOT NULL,
+            elektronnaya_pochta TEXT NOT NULL,
+            telefon TEXT NOT NULL,
+            yuridicheskiy_adres TEXT NOT NULL,
+            inn TEXT NOT NULL UNIQUE,
+            reyting INTEGER NOT NULL CHECK(reyting >= 0),
+            FOREIGN KEY (tip_partnera_id) REFERENCES tip_partnera(id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS tip_produktsii (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            naimenovanie_tipa TEXT NOT NULL UNIQUE,
+            koeffitsient_tipa REAL NOT NULL CHECK(koeffitsient_tipa > 0)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS produktsiya (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tip_produktsii_id INTEGER NOT NULL,
+            naimenovanie_produktsii TEXT NOT NULL,
+            artikyl TEXT NOT NULL UNIQUE,
+            minimalnaya_stoimost REAL NOT NULL CHECK(minimalnaya_stoimost > 0),
+            param1 REAL NOT NULL CHECK(param1 > 0),
+            param2 REAL NOT NULL CHECK(param2 > 0),
+            FOREIGN KEY (tip_produktsii_id) REFERENCES tip_produktsii(id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS tip_materiala (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            naimenovanie_tipa TEXT NOT NULL UNIQUE,
+            protsent_braka REAL NOT NULL CHECK(protsent_braka >= 0)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS sostav_produktsii (
+            produktsiya_id INTEGER NOT NULL,
+            tip_materiala_id INTEGER NOT NULL,
+            PRIMARY KEY (produktsiya_id, tip_materiala_id),
+            FOREIGN KEY (produktsiya_id) REFERENCES produktsiya(id),
+            FOREIGN KEY (tip_materiala_id) REFERENCES tip_materiala(id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS realizatsiya_produktsii (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            partner_id INTEGER NOT NULL,
+            produktsiya_id INTEGER NOT NULL,
+            kolichestvo INTEGER NOT NULL CHECK(kolichestvo > 0),
+            data_prodazhi DATE NOT NULL,
+            FOREIGN KEY (partner_id) REFERENCES partner(id),
+            FOREIGN KEY (produktsiya_id) REFERENCES produktsiya(id)
+        )
+    ''')
+
+    cursor.execute("SELECT COUNT(*) FROM tip_partnera")
+    if cursor.fetchone()[0] == 0:
+        for t in ["ЗАО", "ООО", "ПАО", "ОАО"]:
+            cursor.execute("INSERT INTO tip_partnera (naimenovanie_tipa) VALUES (?)", (t,))
+
+    cursor.execute("SELECT COUNT(*) FROM users")
+    if cursor.fetchone()[0] == 0:
+        admin_hash = generate_password_hash('admin123', method='pbkdf2:sha256')
+        manager_hash = generate_password_hash('manager123', method='pbkdf2:sha256')
+        cursor.execute("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)", 
+                      ('admin', admin_hash, 'admin'))
+        cursor.execute("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)", 
+                      ('manager', manager_hash, 'manager'))
+
+    conn.commit()
+    conn.close()
+
+def authenticate_user(username, password):
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
+    user = cursor.fetchone()
+    conn.close()
+    if user and check_password_hash(user['password_hash'], password):
+        return dict(user)
+    return None
+
+def get_user_by_id(user_id):
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+    user = cursor.fetchone()
+    conn.close()
+    return dict(user) if user else None
+
+def get_all_users():
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, username, role FROM users ORDER BY username")
+    users = cursor.fetchall()
+    conn.close()
+    return [dict(u) for u in users]
+
+def update_user_role(user_id, new_role):
+    if new_role not in ['admin', 'manager']:
+        return False
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE users SET role = ? WHERE id = ?", (new_role, user_id))
+    conn.commit()
+    conn.close()
+    return True
+
+def calculate_discount(total_sales_volume):
+    try:
+        if total_sales_volume < 0:
+            raise ValueError("Объем продаж не может быть отрицательным")
+        if total_sales_volume < 10000:
+            return 0
+        elif total_sales_volume < 50000:
+            return 5
+        elif total_sales_volume < 300000:
+            return 10
+        else:
+            return 15
+    except Exception:
+        return 0
+
+def calculate_required_material(product_type_id, material_type_id, 
+                                product_quantity, product_param1, product_param2):
+    try:
+        if product_type_id <= 0 or material_type_id <= 0:
+            return -1
+        if product_quantity <= 0:
+            return -1
+        if product_param1 <= 0.0 or product_param2 <= 0.0:
+            return -1
+
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT koeffitsient_tipa FROM tip_produktsii WHERE id = ?", (product_type_id,))
+        product_type = cursor.fetchone()
+        if not product_type:
+            conn.close()
+            return -1
+        product_coefficient = product_type['koeffitsient_tipa']
+        
+        cursor.execute("SELECT protsent_braka FROM tip_materiala WHERE id = ?", (material_type_id,))
+        material_type = cursor.fetchone()
+        if not material_type:
+            conn.close()
+            return -1
+        material_defect_rate = material_type['protsent_braka']
+        conn.close()
+
+        material_per_unit = (product_param1 * product_param2) * product_coefficient
+        total_base = material_per_unit * product_quantity
+        total_with_defect = total_base * (1.0 + (material_defect_rate / 100.0))
+        
+        return math.ceil(total_with_defect)
+
+    except Exception:
+        return -1
+
+if __name__ == "__main__":
+    initialize_database()
+    print("База данных инициализирована!")
+
+//app.py
+from flask import Flask, render_template, request, redirect, url_for, flash, session
+from database import (get_connection, initialize_database, calculate_discount, 
+                     calculate_required_material, authenticate_user, get_user_by_id,
+                     get_all_users, update_user_role)
+import sqlite3
+import csv
+import os
+from datetime import datetime
+import re
+from functools import wraps
+
+app = Flask(__name__)
+app.secret_key = 'your_secret_key_here'
+
+initialize_database()
+
+def login_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_id' not in session:
+            flash("Пожалуйста, войдите в систему.", "warning")
+            return redirect(url_for('login'))
+        return f(*args, **kwargs)
+    return decorated_function
+
+def admin_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_id' not in session:
+            flash("Пожалуйста, войдите в систему.", "warning")
+            return redirect(url_for('login'))
+        user = get_user_by_id(session['user_id'])
+        if not user or user['role'] != 'admin':
+            flash("Доступ запрещен. Требуются права администратора.", "error")
+            return redirect(url_for('index'))
+        return f(*args, **kwargs)
+    return decorated_function
+
+def get_current_user():
+    if 'user_id' in session:
+        return get_user_by_id(session['user_id'])
+    return None
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        username = request.form.get('username', '').strip()
+        password = request.form.get('password', '')
+        if not username or not password:
+            flash("Пожалуйста, заполните все поля.", "error")
+            return render_template('login.html')
+        user = authenticate_user(username, password)
+        if user:
+            session['user_id'] = user['id']
+            session['username'] = user['username']
+            session['role'] = user['role']
+            flash(f"Добро пожаловать, {user['username']}!", "success")
+            return redirect(url_for('index'))
+        else:
+            flash("Неверное имя пользователя или пароль.", "error")
+    return render_template('login.html')
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    flash("Вы вышли из системы.", "info")
+    return redirect(url_for('login'))
+
+@app.route('/')
+@login_required
+def index():
+    current_user = get_current_user()
+    search_query = request.args.get('search', '').strip()
+    filter_type = request.args.get('type', '').strip()
+    
+    conn = get_connection()
+    cursor = conn.cursor()
+    
+    query = '''
+        SELECT p.id, p.naimenovanie_partnera, tp.naimenovanie_tipa, 
+               p.reyting, p.telefon, p.elektronnaya_pochta
+        FROM partner p
+        JOIN tip_partnera tp ON p.tip_partnera_id = tp.id
+        WHERE 1=1
+    '''
+    params = []
+    
+    if search_query:
+        query += ' AND (p.naimenovanie_partnera LIKE ? OR p.direktor LIKE ?)'
+        search_param = f'%{search_query}%'
+        params.extend([search_param, search_param])
+    
+    if filter_type:
+        query += ' AND tp.naimenovanie_tipa = ?'
+        params.append(filter_type)
+    
+    query += ' ORDER BY p.naimenovanie_partnera'
+    cursor.execute(query, params)
+    partners = cursor.fetchall()
+    
+    cursor.execute("SELECT DISTINCT naimenovanie_tipa FROM tip_partnera ORDER BY naimenovanie_tipa")
+    partner_types = [row[0] for row in cursor.fetchall()]
+    conn.close()
+    
+    if not partners and (search_query or filter_type):
+        flash("Партнёры по заданным критериям не найдены.", "warning")
+    
+    return render_template('partners.html', 
+                         partners=partners, 
+                         partner_types=partner_types,
+                         search_query=search_query,
+                         filter_type=filter_type,
+                         current_user=current_user)
+
+@app.route('/partner/add', methods=['GET', 'POST'])
+@login_required
+def add_partner():
+    current_user = get_current_user()
+    if current_user['role'] != 'admin':
+        flash("Доступ запрещен. Только администратор может добавлять партнёров.", "error")
+        return redirect(url_for('index'))
+    
+    errors = {}
+    form_data = {}
+    
+    if request.method == 'POST':
+        form_data = {
+            'name': request.form.get('name', '').strip(),
+            'type': request.form.get('type', '').strip(),
+            'rating': request.form.get('rating', '').strip(),
+            'director': request.form.get('director', '').strip(),
+            'phone': request.form.get('phone', '').strip(),
+            'email': request.form.get('email', '').strip(),
+            'address': request.form.get('address', '').strip(),
+            'inn': request.form.get('inn', '').strip()
+        }
+        
+        if not form_data['name']:
+            errors['name'] = "Поле 'Наименование партнёра' не может быть пустым."
+        if not form_data['type']:
+            errors['type'] = "Поле 'Тип партнёра' не выбрано."
+        
+        rating = None
+        try:
+            if not form_data['rating']:
+                errors['rating'] = "Поле 'Рейтинг' не может быть пустым."
+            else:
+                rating = int(form_data['rating'])
+                if rating < 0:
+                    errors['rating'] = "Рейтинг должен быть неотрицательным числом."
+        except ValueError:
+            errors['rating'] = "Поле 'Рейтинг' должно содержать целое неотрицательное число."
+        
+        if not form_data['email']:
+            errors['email'] = "Поле 'Электронная почта' не может быть пустым."
+        elif not re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', form_data['email']):
+            errors['email'] = "Некорректный формат электронной почты."
+        
+        if not form_data['phone']:
+            errors['phone'] = "Поле 'Телефон' не может быть пустым."
+        elif not re.match(r'^[\d\s\+\-\(\)]+$', form_data['phone']):
+            errors['phone'] = "Некорректный формат телефона."
+        
+        if not form_data['director']:
+            errors['director'] = "Поле 'ФИО директора' не может быть пустым."
+        if not form_data['address']:
+            errors['address'] = "Поле 'Юридический адрес' не может быть пустым."
+        if not form_data['inn']:
+            errors['inn'] = "Поле 'ИНН' не может быть пустым."
+        
+        if not errors:
+            try:
+                conn = get_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT id FROM tip_partnera WHERE naimenovanie_tipa = ?", (form_data['type'],))
+                type_row = cursor.fetchone()
+                if not type_row:
+                    conn.close()
+                    flash("Выбранный тип партнёра не найден.", "error")
+                    return redirect(url_for('add_partner'))
+                type_id = type_row[0]
+
+                cursor.execute('''
+                    INSERT INTO partner (tip_partnera_id, naimenovanie_partnera, direktor, 
+                                        elektronnaya_pochta, telefon, yuridicheskiy_adres, inn, reyting)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (type_id, form_data['name'], form_data['director'], 
+                      form_data['email'], form_data['phone'], form_data['address'], 
+                      form_data['inn'], rating))
+                conn.commit()
+                conn.close()
+                flash("Партнёр успешно добавлен!", "success")
+                return redirect(url_for('index'))
+            except sqlite3.IntegrityError as e:
+                if "UNIQUE" in str(e):
+                    errors['inn'] = "Партнёр с таким ИНН уже существует."
+                else:
+                    flash(f"Ошибка базы данных: {str(e)}", "error")
+                    return redirect(url_for('add_partner'))
+            except Exception as e:
+                flash(f"Произошла ошибка: {str(e)}", "error")
+                return redirect(url_for('add_partner'))
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, naimenovanie_tipa FROM tip_partnera ORDER BY naimenovanie_tipa")
+    partner_types = cursor.fetchall()
+    conn.close()
+
+    return render_template('partner_form.html', 
+                         partner_types=partner_types, 
+                         partner=None,
+                         errors=errors,
+                         form_data=form_data,
+                         current_user=current_user)
+
+@app.route('/partner/edit/<int:partner_id>', methods=['GET', 'POST'])
+@login_required
+def edit_partner(partner_id):
+    current_user = get_current_user()
+    if current_user['role'] != 'admin':
+        flash("Доступ запрещен. Только администратор может редактировать партнёров.", "error")
+        return redirect(url_for('index'))
+    
+    errors = {}
+    form_data = {}
+    
+    if request.method == 'POST':
+        form_data = {
+            'name': request.form.get('name', '').strip(),
+            'type': request.form.get('type', '').strip(),
+            'rating': request.form.get('rating', '').strip(),
+            'director': request.form.get('director', '').strip(),
+            'phone': request.form.get('phone', '').strip(),
+            'email': request.form.get('email', '').strip(),
+            'address': request.form.get('address', '').strip(),
+            'inn': request.form.get('inn', '').strip()
+        }
+        
+        if not form_data['name']:
+            errors['name'] = "Поле 'Наименование партнёра' не может быть пустым."
+        if not form_data['type']:
+            errors['type'] = "Поле 'Тип партнёра' не выбрано."
+        
+        rating = None
+        try:
+            if not form_data['rating']:
+                errors['rating'] = "Поле 'Рейтинг' не может быть пустым."
+            else:
+                rating = int(form_data['rating'])
+                if rating < 0:
+                    errors['rating'] = "Рейтинг должен быть неотрицательным числом."
+        except ValueError:
+            errors['rating'] = "Поле 'Рейтинг' должно содержать целое неотрицательное число."
+        
+        if not form_data['email'] or not re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', form_data['email']):
+            errors['email'] = "Некорректный формат электронной почты."
+        if not form_data['phone'] or not re.match(r'^[\d\s\+\-\(\)]+$', form_data['phone']):
+            errors['phone'] = "Некорректный формат телефона."
+        if not form_data['director'] or not form_data['address'] or not form_data['inn']:
+            errors['general'] = "Все поля обязательны для заполнения."
+        
+        if not errors:
+            try:
+                conn = get_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT id FROM tip_partnera WHERE naimenovanie_tipa = ?", (form_data['type'],))
+                type_row = cursor.fetchone()
+                if not type_row:
+                    conn.close()
+                    flash("Выбранный тип партнёра не найден.", "error")
+                    return redirect(url_for('edit_partner', partner_id=partner_id))
+                type_id = type_row[0]
+
+                cursor.execute('''
+                    UPDATE partner 
+                    SET tip_partnera_id=?, naimenovanie_partnera=?, direktor=?, 
+                        elektronnaya_pochta=?, telefon=?, yuridicheskiy_adres=?, inn=?, reyting=?
+                    WHERE id=?
+                ''', (type_id, form_data['name'], form_data['director'], 
+                      form_data['email'], form_data['phone'], form_data['address'], 
+                      form_data['inn'], rating, partner_id))
+                conn.commit()
+                conn.close()
+                flash("Данные партнёра успешно обновлены!", "success")
+                return redirect(url_for('index'))
+            except sqlite3.IntegrityError as e:
+                if "UNIQUE" in str(e):
+                    errors['inn'] = "Партнёр с таким ИНН уже существует."
+                else:
+                    flash(f"Ошибка базы данных: {str(e)}", "error")
+                    return redirect(url_for('edit_partner', partner_id=partner_id))
+            except Exception as e:
+                flash(f"Произошла ошибка: {str(e)}", "error")
+                return redirect(url_for('edit_partner', partner_id=partner_id))
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT p.*, tp.naimenovanie_tipa
+        FROM partner p
+        JOIN tip_partnera tp ON p.tip_partnera_id = tp.id
+        WHERE p.id = ?
+    ''', (partner_id,))
+    partner = cursor.fetchone()
+    cursor.execute("SELECT id, naimenovanie_tipa FROM tip_partnera ORDER BY naimenovanie_tipa")
+    partner_types = cursor.fetchall()
+    conn.close()
+
+    if not partner:
+        flash("Партнёр не найден.", "error")
+        return redirect(url_for('index'))
+
+    return render_template('partner_form.html', 
+                         partner_types=partner_types, 
+                         partner=partner,
+                         errors=errors,
+                         form_data=form_data,
+                         current_user=current_user)
+
+@app.route('/partner/history/<int:partner_id>')
+@login_required
+def partner_history(partner_id):
+    current_user = get_current_user()
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT naimenovanie_partnera FROM partner WHERE id = ?", (partner_id,))
+    partner = cursor.fetchone()
+    if not partner:
+        conn.close()
+        flash("Партнёр не найден.", "error")
+        return redirect(url_for('index'))
+    partner_name = partner[0]
+    cursor.execute('''
+        SELECT pr.naimenovanie_produktsii, rp.kolichestvo, rp.data_prodazhi
+        FROM realizatsiya_produktsii rp
+        JOIN produktsiya pr ON rp.produktsiya_id = pr.id
+        WHERE rp.partner_id = ?
+        ORDER BY rp.data_prodazhi DESC
+    ''', (partner_id,))
+    sales = cursor.fetchall()
+    conn.close()
+    return render_template('history.html', 
+                         partner_name=partner_name, 
+                         sales=sales,
+                         current_user=current_user)
+
+@app.route('/calculate_material', methods=['GET', 'POST'])
+@login_required
+def calculate_material():
+    current_user = get_current_user()
+    if request.method == 'POST':
+        try:
+            product_type_id = int(request.form['product_type_id'])
+            material_type_id = int(request.form['material_type_id'])
+            product_quantity = int(request.form['product_quantity'])
+            product_param1 = float(request.form['product_param1'])
+            product_param2 = float(request.form['product_param2'])
+
+            result = calculate_required_material(
+                product_type_id, material_type_id, 
+                product_quantity, product_param1, product_param2
+            )
+
+            if result == -1:
+                flash("Ошибка расчёта: проверьте корректность введённых ID и параметров.", "error")
+            else:
+                conn = get_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT protsent_braka FROM tip_materiala WHERE id = ?", (material_type_id,))
+                defect_rate = cursor.fetchone()[0]
+                conn.close()
+                flash(f"Для производства требуется {result} единиц материала (с учётом {defect_rate}% брака).", "success")
+        except (ValueError, TypeError):
+            flash("Ошибка: все поля должны содержать корректные числовые значения.", "error")
+        except Exception as e:
+            flash(f"Произошла ошибка: {str(e)}", "error")
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, naimenovanie_tipa FROM tip_produktsii ORDER BY naimenovanie_tipa")
+    product_types = cursor.fetchall()
+    cursor.execute("SELECT id, naimenovanie_tipa FROM tip_materiala ORDER BY naimenovanie_tipa")
+    material_types = cursor.fetchall()
+    conn.close()
+    return render_template('calculate_material.html', 
+                         product_types=product_types, 
+                         material_types=material_types,
+                         current_user=current_user)
+
+@app.route('/export_partners')
+@login_required
+def export_partners():
+    current_user = get_current_user()
+    if current_user['role'] != 'admin':
+        flash("Доступ запрещен. Только администратор может экспортировать данные.", "error")
+        return redirect(url_for('index'))
+    try:
+        search_query = request.args.get('search', '').strip()
+        filter_type = request.args.get('type', '').strip()
+        conn = get_connection()
+        cursor = conn.cursor()
+        query = '''
+            SELECT p.naimenovanie_partnera, tp.naimenovanie_tipa, 
+                   p.reyting, p.telefon, p.elektronnaya_pochta,
+                   p.yuridicheskiy_adres, p.inn
+            FROM partner p
+            JOIN tip_partnera tp ON p.tip_partnera_id = tp.id
+            WHERE 1=1
+        '''
+        params = []
+        if search_query:
+            query += ' AND (p.naimenovanie_partnera LIKE ? OR p.direktor LIKE ?)'
+            search_param = f'%{search_query}%'
+            params.extend([search_param, search_param])
+        if filter_type:
+            query += ' AND tp.naimenovanie_tipa = ?'
+            params.append(filter_type)
+        query += ' ORDER BY p.naimenovanie_partnera'
+        cursor.execute(query, params)
+        partners = cursor.fetchall()
+        conn.close()
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"partners_export_{timestamp}.csv"
+        filepath = os.path.join(os.path.expanduser("~"), "Documents", filename)
+        if not os.path.exists(os.path.dirname(filepath)):
+            filepath = os.path.join(os.getcwd(), filename)
+        with open(filepath, 'w', newline='', encoding='utf-8-sig') as f:
+            writer = csv.writer(f)
+            writer.writerow(['Наименование партнёра', 'Тип партнёра', 'Рейтинг', 
+                           'Телефон', 'Электронная почта', 'Юридический адрес', 'ИНН'])
+            for partner in partners:
+                writer.writerow(partner)
+        flash(f"Данные успешно экспортированы в файл: {filename}", "success")
+        return redirect(url_for('index', search=search_query, type=filter_type))
+    except PermissionError:
+        flash("Ошибка: файл заблокирован другой программой.", "error")
+        return redirect(url_for('index'))
+    except Exception as e:
+        flash(f"Ошибка при экспорте: {str(e)}", "error")
+        return redirect(url_for('index'))
+
+@app.route('/export_history/<int:partner_id>')
+@login_required
+def export_history(partner_id):
+    current_user = get_current_user()
+    if current_user['role'] != 'admin':
+        flash("Доступ запрещен. Только администратор может экспортировать данные.", "error")
+        return redirect(url_for('index'))
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT naimenovanie_partnera FROM partner WHERE id = ?", (partner_id,))
+        partner = cursor.fetchone()
+        if not partner:
+            conn.close()
+            flash("Партнёр не найден.", "error")
+            return redirect(url_for('index'))
+        partner_name = partner[0]
+        cursor.execute('''
+            SELECT pr.naimenovanie_produktsii, rp.kolichestvo, rp.data_prodazhi
+            FROM realizatsiya_produktsii rp
+            JOIN produktsiya pr ON rp.produktsiya_id = pr.id
+            WHERE rp.partner_id = ?
+            ORDER BY rp.data_prodazhi DESC
+        ''', (partner_id,))
+        sales = cursor.fetchall()
+        conn.close()
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"history_{partner_name}_{timestamp}.csv"
+        filepath = os.path.join(os.path.expanduser("~"), "Documents", filename)
+        if not os.path.exists(os.path.dirname(filepath)):
+            filepath = os.path.join(os.getcwd(), filename)
+        with open(filepath, 'w', newline='', encoding='utf-8-sig') as f:
+            writer = csv.writer(f)
+            writer.writerow(['Наименование продукции', 'Количество', 'Дата продажи'])
+            for sale in sales:
+                writer.writerow(sale)
+        flash(f"История реализации экспортирована в файл: {filename}", "success")
+        return redirect(url_for('partner_history', partner_id=partner_id))
+    except PermissionError:
+        flash("Ошибка: файл заблокирован другой программой.", "error")
+        return redirect(url_for('partner_history', partner_id=partner_id))
+    except Exception as e:
+        flash(f"Ошибка при экспорте: {str(e)}", "error")
+        return redirect(url_for('partner_history', partner_id=partner_id))
+
+@app.route('/users')
+@admin_required
+def manage_users():
+    current_user = get_current_user()
+    users = get_all_users()
+    return render_template('users.html', users=users, current_user=current_user)
+
+@app.route('/users/update_role/<int:user_id>', methods=['POST'])
+@admin_required
+def update_role(user_id):
+    current_user = get_current_user()
+    if user_id == current_user['id']:
+        flash("Вы не можете изменить свою собственную роль.", "error")
+        return redirect(url_for('manage_users'))
+    new_role = request.form.get('role')
+    if new_role not in ['admin', 'manager']:
+        flash("Некорректная роль.", "error")
+        return redirect(url_for('manage_users'))
+    if update_user_role(user_id, new_role):
+        flash(f"Роль пользователя успешно изменена на '{new_role}'.", "success")
+    else:
+        flash("Ошибка при обновлении роли.", "error")
+    return redirect(url_for('manage_users'))
+
+if __name__ == '__main__':
+    app.run(debug=True)
+
+//templates/base.html
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Учёт партнёров{% endblock %}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <div class="container">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                <div class="flash-messages">
+                    {% for category, message in messages %}
+                        <div class="flash-message flash-{{ category }}">{{ message }}</div>
+                    {% endfor %}
+                </div>
+            {% endif %}
+        {% endwith %}
+        {% block content %}{% endblock %}
+    </div>
+</body>
+</html>
+
+//templates/login.html
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Вход в систему</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+    <div class="login-container">
+        <div class="login-box">
+            <div class="login-header">
+                <div class="logo">📝</div>
+                <h1>Вход в систему</h1>
+                <p class="subtitle">Учёт партнёров производителя канцтоваров</p>
+            </div>
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                    <div class="flash-messages">
+                        {% for category, message in messages %}
+                            <div class="flash-message flash-{{ category }}">{{ message }}</div>
+                        {% endfor %}
+                    </div>
+                {% endif %}
+            {% endwith %}
+            <form method="POST" class="login-form">
+                <div class="form-group">
+                    <label for="username">Имя пользователя</label>
+                    <input type="text" id="username" name="username" required autofocus>
+                </div>
+                <div class="form-group">
+                    <label for="password">Пароль</label>
+                    <input type="password" id="password" name="password" required>
+                </div>
+                <button type="submit" class="btn btn-accent btn-full">Войти</button>
+            </form>
+            <div class="login-footer">
+                <p><strong>Тестовые учетные записи:</strong></p>
+                <p>Администратор: <code>admin</code> / <code>admin123</code></p>
+                <p>Менеджер: <code>manager</code> / <code>manager123</code></p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
